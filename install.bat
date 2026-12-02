@@ -5,7 +5,7 @@ set "APP=%LOCALAPPDATA%\Uniloader"
 set "OLD=%LOCALAPPDATA%\YTDownloader"
 
 echo ==========================================
-echo   Uniloader 2.3.2 - Installer
+echo   Uniloader 2.3.3 - Installer
 echo ==========================================
 echo Install folder: %APP%
 echo If the app is running, quit it first (tray icon, right-click, Quit).
@@ -32,7 +32,7 @@ if exist "%OLD%" rmdir /s /q "%OLD%"
 
 copy /Y "%~dp0ytdl.py" "%APP%\" >nul
 copy /Y "%~dp0requirements.txt" "%APP%\" >nul
-xcopy /E /I /Y "%~dp0videodl" "%APP%\videodl" >nul
+xcopy /E /I /Y "%~dp0uniloader" "%APP%\uniloader" >nul
 xcopy /E /I /Y "%~dp0assets" "%APP%\assets" >nul
 xcopy /E /I /Y "%~dp0chrome_extension" "%APP%\chrome_extension" >nul
 
