@@ -4,17 +4,20 @@ import os
 import threading
 import time
 
+from .engine import is_audio
 from .paths import DATA_DIR, DEFAULT_FOLDER, OLD_CONFIG
 
 DEFAULTS = {
     # Download tab (also used for Chrome / clipboard downloads)
     "folder": str(DEFAULT_FOLDER),
+    "audio_folder": "",  # empty = same as "folder"
     "format": "MP4 (video)",
     "video_quality": "Best",
     "audio_quality": "High (320 kbps)",
     "cookies": "No login",
-    "playlist": False,
     "subtitles": False,
+    "sponsorblock": False,
+    "split_chapters": False,
     "embed_thumbnail": True,
     "embed_metadata": True,
     # Settings tab
@@ -34,11 +37,12 @@ DEFAULTS = {
     "auto_update": True,
     "close_to_tray": True,
     "last_update_check": 0,
+    "setup_done": False,
 }
 
 # Keys copied into every download job
-JOB_KEYS = ["folder", "format", "video_quality", "audio_quality", "cookies", "playlist",
-            "subtitles", "embed_thumbnail", "embed_metadata", "template", "sub_langs",
+JOB_KEYS = ["format", "video_quality", "audio_quality", "cookies",
+            "subtitles", "sponsorblock", "split_chapters", "embed_thumbnail", "embed_metadata", "template", "sub_langs",
             "speed_limit", "retries", "skip_existing", "mp4_compat", "connections", "precise_cuts"]
 
 
@@ -69,6 +73,7 @@ class Config(dict):
         self._file = JsonFile("config.json", dict)
         data = dict(DEFAULTS)
         if self._file.path.exists():
+            data["setup_done"] = True  # used the app before: no welcome card
             data.update(self._file.load())
         else:  # bring over the folder/format from the first version of the app
             try:
@@ -86,8 +91,19 @@ class Config(dict):
     def save(self):
         self._file.save(dict(self))
 
-    def job_settings(self):
-        return {k: self[k] for k in JOB_KEYS}
+    def folder_key(self, fmt):
+        """Which setting holds the save folder for this format."""
+        return "audio_folder" if is_audio(fmt) and self["audio_folder"] else "folder"
+
+    def folder_for(self, fmt):
+        return self[self.folder_key(fmt)]
+
+    def job_settings(self, fmt=None):
+        o = {k: self[k] for k in JOB_KEYS}
+        o["format"] = fmt or o["format"]
+        o["folder"] = self.folder_for(o["format"])
+        o["playlist"] = False  # chosen per link, never remembered
+        return o
 
 
 class History:
@@ -97,9 +113,9 @@ class History:
         self._file = JsonFile("history.json", list)
         self.items = self._file.load()
 
-    def add(self, title, url, path, fmt, opts=None):
+    def add(self, title, url, path, fmt, opts=None, thumb=""):
         self.items.append({
-            "title": title, "url": url, "path": path, "format": fmt, "opts": opts or {},
+            "title": title, "url": url, "path": path, "format": fmt, "opts": opts or {}, "thumb": thumb,
             "date": time.strftime("%Y-%m-%d %H:%M"),
         })
         self.items = self.items[-self.MAX:]

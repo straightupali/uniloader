@@ -8,7 +8,7 @@ import time
 
 from .paths import DATA_DIR
 
-PORT = 48765
+PORT = 48766  # 48765 belongs to the old "Video Downloader", which may still be installed
 TOKEN_FILE = DATA_DIR / "ipc.token"
 
 
@@ -18,15 +18,16 @@ def send_to_running(message):
         token = TOKEN_FILE.read_text().strip()
         with socket.create_connection(("127.0.0.1", PORT), timeout=2) as s:
             s.sendall((json.dumps({"token": token, **message}) + "\n").encode())
-            s.settimeout(3)
+            s.settimeout(10)  # it may be busy starting up
             return s.recv(8).startswith(b"ok")
     except OSError:
         return False
 
 
 class Server:
-    def __init__(self, on_message):
-        self.on_message = on_message
+    def __init__(self):
+        self.early = []  # links that arrive before the window exists
+        self.on_message = self.early.append
         self.sock = None
         self.token = secrets.token_hex(16)
 
@@ -45,12 +46,12 @@ class Server:
                 if time.time() >= deadline:
                     return False
                 time.sleep(0.3)
-        s.listen(8)
-        self.sock = s
-        try:
+        try:  # before listen(), so whoever can connect also finds the right token
             TOKEN_FILE.write_text(self.token)
         except OSError:
             pass
+        s.listen(8)
+        self.sock = s
         threading.Thread(target=self._serve, daemon=True).start()
         return True
 

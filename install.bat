@@ -5,7 +5,7 @@ set "APP=%LOCALAPPDATA%\Uniloader"
 set "OLD=%LOCALAPPDATA%\YTDownloader"
 
 echo ==========================================
-echo   Uniloader 2.3.3 - Installer
+echo   Uniloader 2.4.0 - Installer
 echo ==========================================
 echo Install folder: %APP%
 echo If the app is running, quit it first (tray icon, right-click, Quit).

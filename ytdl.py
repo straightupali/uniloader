@@ -6,6 +6,7 @@
 """
 import os
 import sys
+import time
 from urllib.parse import parse_qs, urlparse
 
 
@@ -46,6 +47,13 @@ def main():
     from uniloader import ipc
     if not restarted and ipc.send_to_running(message):
         return  # the running app took the links
+    server = ipc.Server()
+    if not server.start(wait=10 if restarted else 0):  # another launch was a moment earlier
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            if ipc.send_to_running(message):
+                return
+            time.sleep(0.2)
 
     if os.name == "nt":  # own taskbar identity: shows our icon instead of Python's
         try:
@@ -54,11 +62,8 @@ def main():
         except Exception:
             pass
 
-    from uniloader import ytdlp_loader
-    ytdlp_loader.install()
-
     from uniloader.ui import App
-    App(incoming=message, start_hidden=tray, restarted=restarted).mainloop()
+    App(incoming=message, start_hidden=tray, server=server).mainloop()
 
 
 if __name__ == "__main__":

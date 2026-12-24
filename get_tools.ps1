@@ -50,3 +50,7 @@ if (-not (Test-Path (Join-Path $ar 'aria2c.exe'))) {
         Write-Host '      (aria2 download failed - downloads will still work, just without fast mode)'
     }
 } else { Write-Host '      aria2 already there' }
+
+# Windows can store programs compressed: far less disk space, same speed
+& "$env:SystemRoot\System32\compact.exe" /c "/s:$App" /i /q /exe:lzx *.exe *.dll *.pyd | Out-Null
+exit 0

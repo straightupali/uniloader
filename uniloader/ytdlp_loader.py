@@ -5,8 +5,11 @@ downloads yt-dlp's official zip build to the data folder, and this finder makes
 Python import yt_dlp from that zip before the frozen copy.
 """
 import importlib.abc
+import re
 import sys
+import zipfile
 import zipimport
+from importlib.metadata import version
 
 from .paths import FROZEN, YTDLP_ZIP
 
@@ -25,8 +28,20 @@ class _ZipFirst(importlib.abc.MetaPathFinder):
         return None
 
 
+def _zip_is_newer():
+    """A new Uniloader can bring a newer yt-dlp than the one downloaded earlier."""
+    def numbers(v):
+        return [int(n) for n in re.findall(r"\d+", v)]
+    try:
+        with zipfile.ZipFile(YTDLP_ZIP) as z:
+            text = z.read("yt_dlp/version.py").decode()
+        return numbers(re.search(r"__version__ = '(.+?)'", text)[1]) > numbers(version("yt-dlp"))
+    except Exception:
+        return True  # can't tell: try it, install() copes with a broken file
+
+
 def install(force=False):
-    if not (FROZEN or force) or not YTDLP_ZIP.exists():
+    if not (FROZEN or force) or not YTDLP_ZIP.exists() or not _zip_is_newer():
         return False
     finder = _ZipFirst(YTDLP_ZIP)
     sys.meta_path.insert(0, finder)

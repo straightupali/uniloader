@@ -11,15 +11,10 @@ import threading
 import time
 import urllib.request
 import uuid
+from datetime import datetime, timedelta
 from urllib.parse import urlparse
 from dataclasses import dataclass, field
 from pathlib import Path
-
-import yt_dlp
-from yt_dlp.downloader import external as _external
-from yt_dlp.cookies import YoutubeDLCookieJar
-from yt_dlp.postprocessor.common import PostProcessor
-from yt_dlp.utils import DownloadCancelled, download_range_func, parse_bytes
 
 from .paths import DATA_DIR, aria2c_path, deno_path, ffmpeg_dir
 
@@ -38,26 +33,19 @@ PP_LABELS = {
     "FFmpegExtractAudio": "Converting audio", "VideoRemuxer": "Remuxing",
     "EmbedSubtitle": "Embedding subtitles", "Metadata": "Adding metadata",
     "EmbedThumbnail": "Embedding thumbnail", "ThumbnailsConvertor": "Converting thumbnail",
-    "ModifyChapters": "Cutting clip",
+    "ModifyChapters": "Cutting out sponsors", "SplitChapters": "Splitting into chapters",
 }
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
-# Remember the aria2c process each worker thread starts, so Cancel can stop it.
-_procs = {}
-
-
-class _TrackedPopen(_external.Popen):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        _procs[threading.get_ident()] = self
-
-
-_external.Popen = _TrackedPopen
+def _y():
+    """yt-dlp, loaded on first use (warm_up does that in the background)."""
+    from . import ytdlp_bridge
+    return ytdlp_bridge
 
 
 def _kill_downloader(thread_id):
-    proc = _procs.get(thread_id)
+    proc = _y().procs.get(thread_id)
     if proc is not None and proc.poll() is None:
         try:
             proc.kill()
@@ -91,6 +79,37 @@ def parse_time(text):
     return secs
 
 
+def parse_clock(text):
+    """'22:30' or '10:30 pm' -> the next time the clock shows that (epoch seconds), '' -> 0.
+    Raises ValueError."""
+    text = (text or "").strip().upper()
+    if not text:
+        return 0
+    try:
+        t = datetime.strptime(text, "%H:%M")
+    except ValueError:
+        t = datetime.strptime(text.replace(" ", ""), "%I:%M%p")
+    now = datetime.now()
+    at = now.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
+    return (at if at > now else at + timedelta(days=1)).timestamp()
+
+
+def find_links(text):
+    """Every web address in the text, without repeats."""
+    return list(dict.fromkeys(re.findall(r"https?://\S+", text or "", re.I)))
+
+
+def to_ranges(numbers):
+    """[1, 2, 3, 5] -> '1-3,5' (yt-dlp's playlist_items format)."""
+    out = []
+    for n in sorted(numbers):
+        if out and n == out[-1][1] + 1:
+            out[-1][1] = n
+        else:
+            out.append([n, n])
+    return ",".join(f"{a}-{b}" if b > a else str(a) for a, b in out)
+
+
 def fmt_time(secs):
     if secs is None:
         return ""
@@ -120,12 +139,40 @@ def clean_error(msg):
     return msg.splitlines()[0][:300] if msg else "Unknown error"
 
 
+# What went wrong in plain words, and the button that fixes it ("login" or "update").
+# First match wins.
+PROBLEMS = [
+    (r"sponsorblock", "SponsorBlock isn't answering. Retry later, or turn off 'Cut out sponsors'.", ""),
+    (r"cookies? database|decrypt|DPAPI|could not find .*profile",
+     "Couldn't read that browser's login. Firefox is the one that works reliably.", "login"),
+    (r"not a bot", "The site wants proof that you're not a bot. Log in to it in Firefox, then use that login.", "login"),
+    (r"sign in|log ?in|private|age.?restricted|confirm your age|members.only|cookies",
+     "This video needs an account. Log in to the site in Firefox, then use that login.", "login"),
+    (r"country|region|geo.?restrict", "This video isn't available in your country.", ""),
+    (r"HTTP Error 429|too many requests", "The site is limiting you for now. Wait a while, then retry.", ""),
+    (r"premieres in|live event will begin|is upcoming", "This video hasn't started yet. Retry when it's out.", ""),
+    (r"no space left|errno 28", "The disk is full. Free up some space, then retry.", ""),
+    (r"ffmpeg|ffprobe", "FFmpeg had a problem or is missing. Details are in the log file (Settings).", ""),
+    (r"unsupported url|no video found", "There's no video this app can download at that link.", ""),
+    (r"unavailable|removed|terminated|HTTP Error 404|does not exist", "This video is gone or was removed.", ""),
+    (r"HTTP Error 403|unable to extract|format is not available|nsig|player response",
+     "The site changed something. Updating yt-dlp usually fixes it.", "update"),
+    (r"getaddrinfo|timed? ?out|connection|unreachable|SSL|urlopen",
+     "Can't reach the site. Check your internet connection, then retry.", ""),
+]
+
+
+def explain(msg):
+    """(plain-language message, fix) for a yt-dlp error. Unknown errors are shown as they are."""
+    return next(((text, fix) for pattern, text, fix in PROBLEMS if re.search(pattern, msg, re.I)), (msg, ""))
+
+
 def valid_speed(text):
-    return not text.strip() or parse_bytes(text.strip()) is not None
+    return not text.strip() or _y().parse_bytes(text.strip()) is not None
 
 
 def valid_template(text):
-    return yt_dlp.YoutubeDL.validate_outtmpl(text) is None
+    return _y().yt_dlp.YoutubeDL.validate_outtmpl(text) is None
 
 
 def format_label(o):
@@ -168,17 +215,16 @@ def _cookie_jar(browser):
     with _cookie_lock:
         loaded, jar = _cookie_jars.get(browser, (0, None))
         if jar is None or time.time() - loaded > 900:
-            from yt_dlp.cookies import extract_cookies_from_browser
-            jar = extract_cookies_from_browser(browser)
+            jar = _y().extract_cookies_from_browser(browser)
             _cookie_jars[browser] = (time.time(), jar)
-        private = YoutubeDLCookieJar()  # each download gets its own copy
+        private = _y().YoutubeDLCookieJar()  # each download gets its own copy
         for c in jar:
             private.set_cookie(c)
         return private
 
 
 def open_ydl(opts, cookies=None):
-    ydl = yt_dlp.YoutubeDL(opts)
+    ydl = _y().yt_dlp.YoutubeDL(opts)
     browser = _browser(cookies)
     if browser:
         ydl.__dict__["cookiejar"] = _cookie_jar(browser)  # use the cached cookies
@@ -220,11 +266,12 @@ class _InfoCache:
         with self.lock:
             return self.key(url, o) in self.pending
 
-    def wait(self, url, o, timeout=120):
+    def wait(self, job, timeout=120):
         with self.lock:
-            ev = self.pending.get(self.key(url, o))
-        if ev:
-            ev.wait(timeout)
+            ev = self.pending.get(self.key(job.url, job.opts))
+        deadline = time.time() + timeout
+        while ev and not ev.wait(0.2) and not job.stopping and time.time() < deadline:
+            pass
 
     def fetch(self, url, o):
         k = self.key(url, o)
@@ -260,12 +307,14 @@ def extract_raw(url, o):
         return _clean(ydl, info) if info and info.get("_type", "video") == "video" else None
 
 
-def warm_up(cookies=None):
-    """Load yt-dlp's 1,800 site extractors, Deno and cookies while the app opens,
+def warm_up(cookies=None, on_loaded=None):
+    """Load yt-dlp, its 1,800 site extractors, Deno and cookies once the window is open,
     so the first download doesn't pay for it."""
     def work():
         try:
-            yt_dlp.YoutubeDL(base_options())
+            _y().yt_dlp.YoutubeDL(base_options())
+            if on_loaded:
+                on_loaded()
             is_supported("https://www.youtube.com/watch?v=aaaaaaaaaaa")
             if deno_path():
                 import subprocess
@@ -283,7 +332,9 @@ def temp_dir(url, o):
     """Private workspace per download, inside the target folder (same drive = instant move).
     Parallel jobs of the same video don't collide, a retried download resumes,
     and yt-dlp never touches files that are already in your folder."""
-    key = f'{url}|{o["format"]}|{o.get("clip_start")}|{o.get("clip_end")}|{o.get("playlist")}'
+    key = json.dumps([url] + [o.get(k) for k in (
+        "format", "video_quality", "audio_quality", "clip_start", "clip_end", "playlist",
+        "playlist_items", "sponsorblock", "split_chapters")])
     root = Path(o["folder"]) / ".partial"
     root.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
@@ -350,13 +401,16 @@ def build_options(o, *, force=False, temp=None, fast=None, rpc=None):
     if clip:
         tag = f" (clip {_tag_time(start or 0)}-{_tag_time(end) if end is not None else 'end'})"
         tmpl = tmpl.replace(".%(ext)s", tag + ".%(ext)s")
-    if o.get("playlist"):  # "My Playlist/003 - Title.mp4" (plain name for single videos)
-        tmpl = "%(playlist_title&{}/|)s%(playlist_index&{:03d} - |)s" + tmpl
+    chapter = "%(title)s/%(section_number)03d - %(section_title)s.%(ext)s"
+    if o.get("playlist"):  # "003 - Title.mp4" (plain name for single videos); _attempt adds the folder
+        tmpl = "%(playlist_index&{:03d} - |)s" + tmpl
+    # both need the whole video, so they're off for clips
+    sponsors, split = (bool(o.get(k)) and not clip for k in ("sponsorblock", "split_chapters"))
 
     opts = {
         "paths": ({"home": str(Path(temp) / "out"), "temp": str(Path(temp) / "work")} if temp
                   else {"home": str(Path(o["folder"]))}),
-        "outtmpl": tmpl,
+        "outtmpl": {"default": tmpl, "chapter": chapter},
         "windowsfilenames": True,
         "noplaylist": not o.get("playlist"),
         "ignoreerrors": "only_download" if o.get("playlist") else False,
@@ -369,13 +423,15 @@ def build_options(o, *, force=False, temp=None, fast=None, rpc=None):
     }
     if ffmpeg_dir():
         opts["ffmpeg_location"] = ffmpeg_dir()
-    speed = (o.get("speed_limit") or "").strip()
-    if speed and parse_bytes(speed):
-        opts["ratelimit"] = parse_bytes(speed)
+    if o.get("playlist") and o.get("playlist_items"):
+        opts["playlist_items"] = o["playlist_items"]
+    speed = _y().parse_bytes((o.get("speed_limit") or "").strip())
+    if speed:
+        opts["ratelimit"] = speed
     if o.get("skip_existing") and not force and not clip:  # one archive per format: MP3 after MP4 still works
         opts["download_archive"] = str(DATA_DIR / f"archive-{fmt.lower()}.txt")
     if clip:
-        opts["download_ranges"] = download_range_func(
+        opts["download_ranges"] = _y().download_range_func(
             None, [(start or 0, end if end is not None else float("inf"))])
         # precise = re-encode the clip (slow); fast = cut at the nearest keyframe (instant)
         opts["force_keyframes_at_cuts"] = bool(o.get("precise_cuts"))
@@ -388,14 +444,18 @@ def build_options(o, *, force=False, temp=None, fast=None, rpc=None):
             f"--max-connection-per-server={n}", f"--split={n}", "--min-split-size=1M",
             "--connect-timeout=10", "--max-tries=5", "--retry-wait=1",
             # IPv4 only + system DNS: avoids long waits on networks without working IPv6
-            "--disable-ipv6=true", "--async-dns=false"]}
+            "--disable-ipv6=true", "--async-dns=false",
+            # quit with the app (saving its position) instead of running on without it
+            f"--stop-with-process={os.getpid()}"]}
         if rpc:  # lets the app read live progress from aria2c
             port, secret = rpc
             opts["external_downloader_args"]["aria2c"] += [
                 "--enable-rpc", "--rpc-listen-all=false", f"--rpc-listen-port={port}",
                 f"--rpc-secret={secret}"]
 
-    pps = []
+    pps = []  # same order as yt-dlp's own command line
+    if sponsors:
+        pps.append({"key": "SponsorBlock", "categories": ["sponsor"], "when": "after_filter"})
     if o.get("embed_thumbnail"):
         opts["writethumbnail"] = True
         pps.append({"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"})
@@ -409,7 +469,8 @@ def build_options(o, *, force=False, temp=None, fast=None, rpc=None):
         opts["format"] = f"bv*{cap}+ba/b{cap}/bv*+ba/b"
         if fmt == "MP4":
             # H.264 + AAC plays everywhere; turn off in Settings to allow 4K VP9/AV1 in MP4
-            opts["format_sort"] = ["vcodec:h264", "acodec:aac"] if o.get("mp4_compat") else ["acodec:aac"]
+            # ...or pick a quality yourself: then that resolution matters more than the codec
+            opts["format_sort"] = ((["res"] if h else []) + ["vcodec:h264"] if o.get("mp4_compat") else []) + ["acodec:aac"]
         opts["merge_output_format"] = fmt.lower()
         pps.append({"key": "FFmpegVideoRemuxer", "preferedformat": fmt.lower()})
         if o.get("subtitles"):
@@ -417,10 +478,15 @@ def build_options(o, *, force=False, temp=None, fast=None, rpc=None):
             opts.update(writesubtitles=True, writeautomaticsub=True,
                         subtitleslangs=[f"{x}.*" for x in langs] + ["-live_chat"])
             pps.append({"key": "FFmpegEmbedSubtitle", "already_have_subtitle": False})
+    if sponsors:
+        pps.append({"key": "ModifyChapters", "remove_sponsor_segments": ["sponsor"],
+                    "force_keyframes": bool(o.get("precise_cuts"))})
     if o.get("embed_metadata"):
         pps.append({"key": "FFmpegMetadata", "add_chapters": True, "add_metadata": True})
     if o.get("embed_thumbnail"):
         pps.append({"key": "EmbedThumbnail", "already_have_thumbnail": False})
+    if split:
+        pps.append({"key": "FFmpegSplitChapters", "force_keyframes": bool(o.get("precise_cuts"))})
     opts["postprocessors"] = pps
     return opts
 
@@ -433,15 +499,30 @@ class Job:
     force: bool = False
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
     title: str = ""
-    status: str = "Queued"  # Queued Starting Downloading Processing Done Skipped Failed Cancelled
+    thumb: str = ""
+    start_at: float = 0      # scheduled: don't start before this time (0 = as soon as possible)
+    done: list = field(default_factory=list)  # ids already saved, so a resumed playlist skips them
+    status: str = "Queued"  # Queued Paused Starting Downloading Processing Done Skipped Failed Cancelled
     progress: float = 0.0
     detail: str = ""
     item: str = ""
     error: str = ""
+    fix: str = ""  # which fix button to offer (see PROBLEMS)
     files: list = field(default_factory=list)
     errors: list = field(default_factory=list)
     skipped: int = 0
     cancel: bool = False
+    pause: bool = False
+    prefetched: bool = False
+
+    @property
+    def stopping(self):
+        """The worker should stop now. Pausing lets a merge/convert that already started finish."""
+        return self.cancel or (self.pause and self.status != "Processing")
+
+    @property
+    def scheduled(self):
+        return self.status == "Queued" and self.start_at > time.time()
 
     @property
     def active(self):
@@ -452,7 +533,9 @@ class Job:
         return self.status in ("Done", "Skipped", "Failed", "Cancelled")
 
     def to_saved(self):
-        return {"url": self.url, "opts": self.opts, "force": self.force, "title": self.title}
+        return {"url": self.url, "opts": self.opts, "force": self.force, "title": self.title,
+                "thumb": self.thumb, "start_at": self.start_at, "done": self.done,
+                "paused": self.status == "Paused" or self.pause}
 
 
 class _Logger:
@@ -460,6 +543,8 @@ class _Logger:
         self.job = job
 
     def debug(self, msg):
+        if self.job.stopping:  # yt-dlp logs every step, so this also stops "getting video info"
+            raise _y().DownloadCancelled("Cancelled")
         if "has already been recorded in the archive" in msg:
             self.job.skipped += 1
 
@@ -469,6 +554,7 @@ class _Logger:
         pass
 
     def error(self, msg):
+        print(time.strftime("%Y-%m-%d %H:%M"), self.job.url, ANSI.sub("", str(msg)))  # full text for the log file
         self.job.errors.append(clean_error(msg))
 
 
@@ -477,39 +563,86 @@ class DownloadManager:
         self.jobs = []
         self.cv = threading.Condition()
         self.get_parallel = get_parallel
-        self.on_file = on_file          # (job, path, title)   - called from worker threads
+        self.on_file = on_file          # (job, path, title, url, thumb) - called from worker threads
         self.on_finished = on_finished  # (job)                - called from worker threads
         threading.Thread(target=self._dispatch, daemon=True).start()
         threading.Thread(target=self._prefetch_loop, daemon=True).start()
 
     # ----- public -----
-    def add(self, url, opts, force=False, title=""):
-        job = Job(url=url, opts=opts, force=force, title=title)
+    def add(self, url, opts, force=False, title="", paused=False, **extra):
+        job = Job(url=url, opts=opts, force=force, title=title, **extra)
+        if paused:
+            job.status = "Paused"
         with self.cv:
             self.jobs.append(job)
             self.cv.notify_all()
         return job
 
+    def _requeue(self, job):
+        job.status, job.progress, job.detail, job.error, job.item, job.fix = "Queued", 0.0, "", "", "", ""
+        job.cancel, job.pause, job.errors, job.files, job.skipped = False, False, [], [], 0
+        job.prefetched = False
+        self.cv.notify_all()
+
     def retry(self, job):
         with self.cv:
-            job.status, job.progress, job.detail, job.error, job.item = "Queued", 0.0, "", "", ""
-            job.cancel, job.errors, job.files, job.skipped = False, [], [], 0
+            job.start_at = 0
+            self._requeue(job)
+
+    def start_now(self, job):
+        with self.cv:
+            job.start_at = 0
             self.cv.notify_all()
+
+    def pause(self, job):
+        with self.cv:
+            if job.status == "Queued":
+                job.status, job.detail = "Paused", ""
+            elif job.active:
+                job.pause = True  # the worker stops, keeps the partial files and sets "Paused"
+
+    def resume(self, job):
+        with self.cv:
+            if job.status == "Paused":
+                self._requeue(job)
+
+    def move(self, job, step):
+        """Swap with the neighbour above (-1) or below (+1)."""
+        with self.cv:
+            i = self.jobs.index(job)
+            if 0 <= i + step < len(self.jobs):
+                self.jobs[i], self.jobs[i + step] = self.jobs[i + step], self.jobs[i]
 
     def cancel(self, job):
         with self.cv:
             job.cancel = True
-            if job.status == "Queued":
-                job.status = "Cancelled"
+            if job.status in ("Queued", "Paused"):
+                self._drop_partial(job)
+                job.status, job.detail = "Cancelled", ""
             self.cv.notify_all()
 
     def remove(self, job):
         with self.cv:
             if job in self.jobs and not job.active:
                 self.jobs.remove(job)
+                if job.status == "Failed":
+                    self._drop_partial(job)
+
+    def _drop_partial(self, job):
+        """Delete a stopped job's partial files, unless the same download is in the list twice."""
+        try:
+            tmp = temp_dir(job.url, job.opts)
+            if not any(j is not job and j.url == job.url and not j.finished and temp_dir(j.url, j.opts) == tmp
+                       for j in self.jobs):
+                cleanup_temp(tmp)
+        except OSError:
+            pass  # e.g. the drive isn't connected
 
     def clear_finished(self):
         with self.cv:
+            for j in self.jobs:
+                if j.status == "Failed":
+                    self._drop_partial(j)
             self.jobs = [j for j in self.jobs if not j.finished]
 
     def unfinished(self):
@@ -526,9 +659,10 @@ class DownloadManager:
         """Fetch info for the next waiting links while others download."""
         while True:
             time.sleep(1.0)
-            waiting = [j for j in list(self.jobs) if j.status == "Queued"][:2]
+            waiting = [j for j in list(self.jobs) if j.status == "Queued" and not j.scheduled][:2]
             for j in waiting:
-                if not j.opts.get("playlist") and info_cache.get(j.url, j.opts) is None:
+                if not j.prefetched and not j.opts.get("playlist") and info_cache.get(j.url, j.opts) is None:
+                    j.prefetched = True  # once: a dead link must not be asked for again and again
                     j.detail = "Getting video info in advance..."
                     info_cache.fetch(j.url, j.opts)
                     if j.status == "Queued":
@@ -539,7 +673,7 @@ class DownloadManager:
         while True:
             with self.cv:
                 while True:
-                    nxt = next((j for j in self.jobs if j.status == "Queued"), None)
+                    nxt = next((j for j in self.jobs if j.status == "Queued" and not j.scheduled), None)
                     if nxt and self.active_count() < max(1, int(self.get_parallel())):
                         break
                     self.cv.wait(1.0)
@@ -550,10 +684,13 @@ class DownloadManager:
     def _run(self, job):
         state = {"title": job.title, "url": job.url}
         fast = uses_fast_mode(job.opts)
-        tmp = None
+        tmp, cancelled = None, ()
         try:
+            cancelled = _y().DownloadCancelled
             tmp = temp_dir(job.url, job.opts)
-            info_cache.wait(job.url, job.opts)  # a prefetch for this link is running
+            info_cache.wait(job)  # a prefetch for this link is running
+            if job.stopping:
+                raise cancelled("Cancelled")
             cached = info_cache.get(job.url, job.opts)
             # 1) reuse fetched info  2) fresh info  3) normal downloader (if fast mode failed)
             plans = ([(fast, cached)] if cached else []) + [(fast, None)] + ([(False, None)] if fast else [])
@@ -565,10 +702,10 @@ class DownloadManager:
                                   else "Getting fresh video info...")
                 try:
                     self._attempt(job, state, tmp, use_fast, info)
-                except DownloadCancelled:
+                except cancelled:
                     raise
                 except Exception:
-                    if last or job.cancel or job.files:
+                    if last or job.stopping or job.files:
                         raise
                     if info is not None:
                         info_cache.drop(job.url, job.opts)
@@ -588,19 +725,21 @@ class DownloadManager:
             elif job.skipped:
                 job.status, job.progress, job.detail = "Skipped", 1.0, "Already downloaded"
             elif job.errors:
-                job.status, job.error = "Failed", job.errors[-1]
-                job.detail = job.error
+                self._fail(job, job.errors[-1])
             else:
                 job.status, job.detail = "Done", "Nothing new to download"
-        except DownloadCancelled:
-            job.status, job.detail = "Cancelled", ""
+        except cancelled:
+            job.status, job.detail = "Paused" if job.pause and not job.cancel else "Cancelled", ""
         except Exception as e:
-            job.status = "Cancelled" if job.cancel else "Failed"
-            job.error = clean_error(job.errors[-1] if job.errors else e)
-            job.detail = "" if job.cancel else job.error
+            if job.cancel or job.pause:
+                job.status, job.detail = "Cancelled" if job.cancel else "Paused", ""
+            else:
+                self._fail(job, clean_error(job.errors[-1] if job.errors else e))
         finally:
-            _procs.pop(threading.get_ident(), None)
-            if tmp and job.status != "Failed":  # keep partial files only for a retry
+            job.pause = False
+            if cancelled:
+                _y().procs.pop(threading.get_ident(), None)
+            if tmp and job.status not in ("Failed", "Paused"):  # keep partial files for a retry / resume
                 cleanup_temp(tmp)
             try:
                 self.on_finished(job)
@@ -609,15 +748,27 @@ class DownloadManager:
             with self.cv:
                 self.cv.notify_all()
 
+    @staticmethod
+    def _fail(job, error):
+        job.status, (job.error, job.fix) = "Failed", explain(error)
+        job.detail = job.error
+
     def _attempt(self, job, state, tmp, fast, info=None):
         watcher = _FastWatcher(job) if fast else None
 
-        def progress(d):
-            if job.cancel:
-                raise DownloadCancelled("Cancelled")
-            info = d.get("info_dict") or {}
+        def remember(info):
             state["title"] = info.get("title") or state["title"]
             state["url"] = info.get("webpage_url") or state["url"]
+            state["playlist"] = info.get("playlist_title") or state.get("playlist")
+            state["id"] = info.get("id") or state.get("id")
+            state["thumb"] = _pick_thumb(info) or state.get("thumb") or ""
+            job.thumb = job.thumb or state["thumb"]
+
+        def progress(d):
+            if job.stopping:
+                raise _y().DownloadCancelled("Cancelled")
+            info = d.get("info_dict") or {}
+            remember(info)
             if not job.title or job.opts.get("playlist"):
                 job.title = info.get("playlist_title") or state["title"] or job.title
             idx, n = info.get("playlist_index"), info.get("n_entries") or info.get("playlist_count")
@@ -644,8 +795,7 @@ class DownloadManager:
             name = d.get("postprocessor", "")
             if name == "VDCapture":
                 return
-            info = d.get("info_dict") or {}
-            state["title"] = info.get("title") or state["title"]
+            remember(d.get("info_dict") or {})
             if not job.title and state["title"]:
                 job.title = state["title"]
             if d["status"] == "started":
@@ -655,13 +805,20 @@ class DownloadManager:
                 job.detail = PP_LABELS.get(name, PP_LABELS.get(name.replace("FFmpeg", ""), "Processing..."))
 
         def post_hook(path):
-            path = deliver(path, Path(tmp) / "out", job.opts["folder"])
+            folder = Path(job.opts["folder"])
+            if job.opts.get("playlist") and state.get("playlist"):  # "My Playlist/003 - Title.mp4"
+                folder /= _y().sanitize_path(_y().sanitize_filename(state["playlist"]), force=True)
+            path = deliver(path, Path(tmp) / "out", folder)
             job.files.append(path)
+            job.done.append(state.get("id"))
+            for extra in sorted((Path(tmp) / "out").rglob("*")):  # the separate chapter files
+                if extra.is_file():
+                    deliver(extra, Path(tmp) / "out", folder)
             title = state["title"] or Path(path).stem
             if not job.title:
                 job.title = title
             try:
-                self.on_file(job, path, title, state["url"])
+                self.on_file(job, path, title, state["url"], state.get("thumb") or "")
             except Exception:
                 pass
 
@@ -669,11 +826,13 @@ class DownloadManager:
                              rpc=(watcher.port, watcher.secret) if watcher else None)
         opts.update(logger=_Logger(job), progress_hooks=[progress],
                     postprocessor_hooks=[pp_hook], post_hooks=[post_hook])
+        if job.done:  # resumed playlist
+            opts["match_filter"] = lambda i, *a, **k: "already saved" if i.get("id") in job.done else None
         if info is not None:
             job.detail = "Starting download..."
         with open_ydl(opts, job.opts.get("cookies")) as ydl:
             if watcher:
-                ydl.add_post_processor(VDCapturePP(watcher), when="before_dl")
+                ydl.add_post_processor(_y().VDCapturePP(watcher), when="before_dl")
                 watcher.start()
             try:
                 if info is not None:  # info already fetched: skip extraction
@@ -683,20 +842,8 @@ class DownloadManager:
             finally:
                 if watcher:
                     watcher.stop()
-        if job.cancel:
-            raise DownloadCancelled("Cancelled")
-
-
-class VDCapturePP(PostProcessor):
-    """Runs just before each video downloads: tells the watcher the expected size."""
-
-    def __init__(self, watcher):
-        super().__init__(None)
-        self.watcher = watcher
-
-    def run(self, info):
-        self.watcher.begin(info)
-        return [], info
+        if job.stopping:
+            raise _y().DownloadCancelled("Cancelled")
 
 
 class _FastWatcher:
@@ -750,6 +897,9 @@ class _FastWatcher:
         if job.cancel:
             _kill_downloader(self.owner)
             return
+        if job.stopping:  # paused: let aria2c save its position and exit
+            self._rpc("aria2.shutdown")
+            return
         active = self._rpc("aria2.tellActive", ["completedLength", "totalLength",
                                                 "downloadSpeed", "connections"])
         stopped = self._rpc("aria2.tellStopped", 0, 100, ["gid", "status", "totalLength"])
@@ -797,7 +947,12 @@ def fetch_preview(url, playlist=False, cookies=None):
     entries = info.get("entries")
     if entries is not None:
         entries = list(entries)
-        return {"kind": "playlist", "title": info.get("title") or "Playlist",
+        # (position, title, seconds) for "Choose videos"; not for channels whose entries are tabs
+        nested = any(e.get("_type") == "playlist" or e.get("ie_key") == "YoutubeTab" for e in entries)
+        numbers = info.get("requested_entries") or range(1, len(entries) + 1)
+        return {"kind": "playlist",
+                "videos": [] if nested else [(n, e.get("title") or e.get("url") or "?", e.get("duration"))
+                                             for n, e in zip(numbers, entries)], "title": info.get("title") or "Playlist",
                 "uploader": info.get("uploader") or info.get("channel") or "",
                 "count": info.get("playlist_count") or len(entries),
                 "thumb": _pick_thumb(info) or next((_pick_thumb(e) for e in entries if _pick_thumb(e)), None),
@@ -835,6 +990,5 @@ def is_supported(url):
         return False
     with _ext_lock:
         if _extractors is None:
-            from yt_dlp.extractor import gen_extractor_classes
-            _extractors = [ie for ie in gen_extractor_classes() if ie.ie_key() != "Generic"]
+            _extractors = [ie for ie in _y().gen_extractor_classes() if ie.ie_key() != "Generic"]
     return any(ie.suitable(url) for ie in _extractors)

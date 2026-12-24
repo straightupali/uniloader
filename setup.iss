@@ -1,6 +1,6 @@
 ; Inno Setup script - compiled by build_setup.bat
 #define AppName "Uniloader"
-#define AppVersion "2.3.3"
+#define AppVersion "2.4.0"
 #define AppExe "Uniloader.exe"
 
 [Setup]
@@ -21,6 +21,9 @@ SetupIconFile=assets\Uniloader.ico
 UninstallDisplayIcon={app}\{#AppExe}
 Compression=lzma2/max
 SolidCompression=yes
+; ffmpeg.exe and ffprobe.exe are mostly the same data: a window bigger than one of them stores it once
+LZMADictionarySize=131072
+LZMAUseSeparateProcess=yes
 WizardStyle=modern
 CloseApplications=yes
 
@@ -46,6 +49,10 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Uniloader"; Flags: uninsdeletevalue dontcreatekey
 
 [Run]
+; Windows can store programs compressed: far less disk space, same speed
+Filename: "{sys}\compact.exe"; Parameters: "/c /s:""{app}"" /i /q /exe:lzx *.exe *.dll *.pyd"; StatusMsg: "Saving disk space..."; Flags: runhidden
+; the app updates itself with a silent install, then it has to come back
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: WizardSilent
 Filename: "{app}\{#AppExe}"; Description: "Open {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
