@@ -16,7 +16,7 @@ from pathlib import Path
 TMP = Path(tempfile.mkdtemp(prefix="uniloader-test-"))
 os.environ["APPDATA"] = str(TMP / "appdata")  # before the import: never touch the real settings
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from uniloader import channels, engine, settings, updater, ytdlp_loader  # noqa: E402
+from uniloader import channels, engine, settings, system, updater, ytdlp_loader  # noqa: E402
 
 VIDEO, HITS = TMP / "video.mp4", Counter()
 
@@ -108,6 +108,8 @@ def sha(p):
 def test_helpers():
     assert engine.to_ranges([5, 1, 2, 3]) == "1-3,5" and engine.to_ranges([]) == ""
     assert engine.find_links("x https://a.com/1\nhttps://b.com/2 https://a.com/1") == ["https://a.com/1", "https://b.com/2"]
+    data = system._file_list([r"C:\a b.mp4", r"C:\ف.mp3"])
+    assert data[0] == 20 and data[20:].decode("utf-16-le") == "C:\\a b.mp4\0C:\\ف.mp3\0\0"
     at = engine.parse_clock("10:30 pm")
     assert time.localtime(at)[3:5] == (22, 30) and 0 < at - time.time() <= 86400 and engine.parse_clock("") == 0
     for bad in ("25:00", "soon"):

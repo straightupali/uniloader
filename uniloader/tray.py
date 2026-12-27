@@ -21,7 +21,7 @@ class Tray:
                 pystray.Menu.SEPARATOR,
                 item("Quit", lambda: call_soon(on_quit)),
             )
-            self.icon = pystray.Icon("Uniloader", icon_image(64), "Uniloader", menu)
+            self.icon = pystray.Icon("Uniloader", icon_image(32), "Uniloader", menu)
             self.icon.run_detached()
             self.ok = True
         except Exception:

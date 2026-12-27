@@ -1,6 +1,6 @@
 ; Inno Setup script - compiled by build_setup.bat
 #define AppName "Uniloader"
-#define AppVersion "2.4.0"
+#define AppVersion "2.5.0"
 #define AppExe "Uniloader.exe"
 
 [Setup]

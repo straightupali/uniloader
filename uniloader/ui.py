@@ -79,6 +79,7 @@ TIPS = {
                      "pick 1440p or 2160p yourself, or use MKV, for more.",
     "quality_audio": "Audio quality (bitrate). 320 kbps is the best MP3 quality; 128 kbps makes small files.",
     "folder": "Where finished files are saved. Partial downloads stay hidden until they finish.",
+    "copy_file": "Copies the file itself. Then press Ctrl+V in WhatsApp, Discord, an email or a folder.",
     "paste": "Paste the link from your clipboard. You can also press Ctrl+V or right-click the box.",
     "preview": "Check the title, length and available qualities first. The download then starts faster, "
                "because the video info is already fetched.",
@@ -1136,6 +1137,20 @@ class App(ctk.CTk):
         files = [f for f in job.files if Path(f).exists()]
         system.open_path(files[-1] if files else job.opts["folder"])
 
+    def copy_files(self, button, files):
+        try:
+            files = [f for f in files if Path(f).exists()]
+            if not files:
+                raise OSError("the file was moved or deleted")
+            system.copy_files(files, self.winfo_id())
+        except Exception as e:
+            self.set_status(f"Couldn't copy: {e}")
+            return
+        self.set_status(f"Copied {short(Path(files[0]).name, 60) if len(files) == 1 else f'{len(files)} files'}. "
+                        "Paste it into a chat, an email or a folder.")
+        button.configure(text="Copied ✓")
+        self.after(1500, lambda: button.winfo_exists() and button.configure(text="Copy"))
+
     def reveal_job(self, job):
         files = [f for f in job.files if Path(f).exists()]
         if files:
@@ -1995,6 +2010,7 @@ class JobRow(ctk.CTkFrame):
             "cancel": ghost(self.btns, "Cancel", lambda: act("cancel", job), width=70),
             "retry": ghost(self.btns, "Retry", lambda: app.retry_job(job), width=64),
             "open": ghost(self.btns, "Open", lambda: app.open_job(job), width=60),
+            "copy": tip(ghost(self.btns, "Copy", lambda: app.copy_files(self.b["copy"], job.files), width=70), "copy_file"),
             "folder": ghost(self.btns, "Folder", lambda: app.reveal_job(job), width=64),
             "remove": ghost(self.btns, "✕", lambda: app.remove_job(job), width=32, border=False),
         }
@@ -2042,12 +2058,14 @@ class JobRow(ctk.CTkFrame):
         show = (waiting, waiting, j.scheduled,
                 j.status in ("Queued", "Starting", "Downloading") and not j.pause and not j.cancel,
                 j.status == "Paused", bool(fix), not j.finished and not j.cancel, j.status in ("Failed", "Cancelled"),
-                j.status == "Done" and bool(j.files), j.status in ("Done", "Skipped"), j.finished)
+                j.status == "Done" and bool(j.files), j.status == "Done" and bool(j.files),
+                j.status in ("Done", "Skipped"), j.finished)
         if show != self._btn_state:
             self._btn_state = show
             for btn in self.b.values():
                 btn.pack_forget()
-            for visible, key in zip(show, ("up", "down", "now", "pause", "resume", "fix", "cancel", "retry", "open", "folder", "remove")):
+            for visible, key in zip(show, ("up", "down", "now", "pause", "resume", "fix", "cancel", "retry", "open",
+                                          "copy", "folder", "remove")):
                 if visible:
                     self.b[key].pack(side="left", padx=(6, 0))
 
@@ -2065,10 +2083,12 @@ class HistoryRow(ctk.CTkFrame):
         label(self, info, 12, muted=True).grid(row=1, column=1, sticky="ew", padx=(14, 8), pady=(4, 14))
         b = ctk.CTkFrame(self, fg_color="transparent")
         b.grid(row=0, column=2, rowspan=2, padx=14)
-        ghost(b, "Open", lambda: system.open_path(e["path"]), width=60,
-              state="normal" if exists else "disabled").pack(side="left", padx=(6, 0))
+        if exists:
+            ghost(b, "Open", lambda: system.open_path(e["path"]), width=60).pack(side="left", padx=(6, 0))
+            copy = ghost(b, "Copy", lambda: app.copy_files(copy, [e["path"]]), width=70)
+            tip(copy, "copy_file").pack(side="left", padx=(6, 0))
         ghost(b, "Folder", lambda: system.reveal(e["path"]), width=64).pack(side="left", padx=(6, 0))
-        ghost(b, "Download again", lambda: app.redownload(e), width=118).pack(side="left", padx=(6, 0))
+        ghost(b, "Download again", lambda: app.redownload(e), width=110).pack(side="left", padx=(6, 0))
 
 
 class Toast(ctk.CTkToplevel):

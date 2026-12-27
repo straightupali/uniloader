@@ -1,95 +1,98 @@
-"""App icon, drawn with Pillow (no image files needed). Pick a style with ICON_STYLE."""
-from PIL import Image, ImageChops, ImageDraw
+"""The app icon: a play button dropping into a glowing U.
 
-from .paths import ASSETS
+`python -m uniloader.icon` draws it again into assets/ and chrome_extension/icons/.
+"""
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
-ICON_STYLE = "A"
-INDIGO, VIOLET = (99, 102, 241), (168, 85, 247)
-CORAL, PINK = (251, 113, 133), (236, 72, 153)
-INK = (17, 19, 28)
+from .paths import APP_DIR, ASSETS
 
-
-def _gradient(s, c1, c2):
-    """Diagonal gradient from top-left (c1) to bottom-right (c2)."""
-    g = Image.linear_gradient("L").rotate(-45, expand=True)
-    w, h = g.size
-    g = g.crop((w // 4, h // 4, w * 3 // 4, h * 3 // 4)).resize((s, s))
-    return Image.composite(Image.new("RGBA", (s, s), c2 + (255,)), Image.new("RGBA", (s, s), c1 + (255,)), g)
+S = 1024  # drawn big, then shrunk = smooth edges
+LAVA = ("#FFC93C", "#FF7A1A", "#FF2E63", "#B5179E")
 
 
-def _squircle(s):
-    m = Image.new("L", (s, s), 0)
-    ImageDraw.Draw(m).rounded_rectangle([0, 0, s - 1, s - 1], radius=int(s * 0.235), fill=255)
+def _shape(draw):
+    m = Image.new("L", (S, S), 0)
+    draw(ImageDraw.Draw(m))
     return m
 
 
-def _line(d, pts, w, fill=255):
-    d.line(pts, fill=fill, width=int(w), joint="curve")
-    for x, y in (pts[0], pts[-1]):
-        d.ellipse([x - w / 2, y - w / 2, x + w / 2, y + w / 2], fill=fill)
+def _gradient(colors):
+    """The colors from top to bottom."""
+    img = Image.new("RGB", (1, len(colors)))
+    for y, color in enumerate(colors):
+        img.putpixel((0, y), tuple(bytes.fromhex(color[1:])))
+    return img.resize((S, S), Image.BILINEAR)
 
 
-def _arrow_mask(s, tray=True, scale=1.0, cy=0.5):
-    m = Image.new("L", (s, s), 0)
-    d = ImageDraw.Draw(m)
-    w, cx = s * 0.085 * scale, s / 2
-    top, tip = s * (cy - 0.24 * scale), s * (cy + 0.09 * scale)
-    d.rounded_rectangle([cx - w / 2, top - w / 2, cx + w / 2, tip], radius=w / 2, fill=255)  # shaft
-    arm = s * 0.155 * scale
-    _line(d, [(cx - arm, tip - arm), (cx, tip), (cx + arm, tip - arm)], w)               # head
-    if tray:
-        y, half, tw = s * (cy + 0.235 * scale), s * 0.2 * scale, w * 0.85
-        d.rounded_rectangle([cx - half - tw / 2, y - tw / 2, cx + half + tw / 2, y + tw / 2],
-                            radius=tw / 2, fill=255)
-    return m
+def _tile(d):
+    d.rounded_rectangle([0, 0, S - 1, S - 1], radius=240, fill=255)
 
 
-def _draw(style, s):
-    shape = _squircle(s)
-    if style == "A":    # indigo-violet tile, white arrow into a tray
-        img = _gradient(s, INDIGO, VIOLET)
-        img.paste((255, 255, 255, 255), mask=_arrow_mask(s))
-    elif style == "B":  # play button with a download badge
-        img = _gradient(s, CORAL, PINK)
-        m = Image.new("L", (s, s), 0)
-        d = ImageDraw.Draw(m)
-        tri = [(s * 0.36, s * 0.27), (s * 0.36, s * 0.73), (s * 0.74, s * 0.5)]
-        d.polygon(tri, fill=255)
-        lw = s * 0.07
-        d.line(tri + [tri[0]], fill=255, width=int(lw), joint="curve")
-        for x, y in tri:  # round the corners
-            d.ellipse([x - lw / 2, y - lw / 2, x + lw / 2, y + lw / 2], fill=255)
-        img.paste((255, 255, 255, 255), mask=m)
-        r, bx, by = s * 0.17, s * 0.74, s * 0.74
-        badge = Image.new("L", (s, s), 0)
-        ImageDraw.Draw(badge).ellipse([bx - r, by - r, bx + r, by + r], fill=255)
-        img.paste(INK + (255,), mask=badge)
-        a = _arrow_mask(s, tray=False, scale=0.42, cy=0.74).transform(
-            (s, s), Image.AFFINE, (1, 0, -(bx - s / 2), 0, 1, 0))
-        img.paste((255, 255, 255, 255), mask=a)
-    elif style == "C":  # dark tile, gradient arrow
-        img = Image.new("RGBA", (s, s), INK + (255,))
-        img.paste(_gradient(s, INDIGO, VIOLET), mask=_arrow_mask(s))
-    else:               # "D": light tile, gradient ring + arrow
-        img = Image.new("RGBA", (s, s), (248, 249, 252, 255))
-        ring = Image.new("L", (s, s), 0)
-        d = ImageDraw.Draw(ring)
-        d.ellipse([s * 0.16, s * 0.16, s * 0.84, s * 0.84], fill=255)
-        d.ellipse([s * 0.235, s * 0.235, s * 0.765, s * 0.765], fill=0)
-        both = ImageChops.lighter(ring, _arrow_mask(s, tray=False, scale=0.78, cy=0.47))
-        img.paste(_gradient(s, INDIGO, VIOLET), mask=both)
-    out = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    out.paste(img, mask=shape)
-    return out
+def make_icon(size=256):
+    small = size <= 32  # tiny sizes: thicker shapes, no glow
+    img = _gradient(("#1D1424", "#09080E"))
+    lava, white = _gradient(LAVA), Image.new("RGB", (S, S), "white")
+    mid, half, w = S // 2, 292 if small else 272, 168 if small else 152  # U: distance to each arm, thickness
+    top, bottom, drop, r = 250 if small else 310, 910 if small else 866, 460 if small else 484, 40
 
+    def u(d):
+        out, x = half + w // 2, half - w // 2
+        d.rounded_rectangle([mid - out, -S, mid + out, bottom], radius=out, fill=255)
+        d.rounded_rectangle([mid - x + 1, -S, mid + x - 1, bottom - w], radius=x, fill=0)
+        d.rectangle([0, 0, S, top], fill=0)
+        for cx in (mid - half, mid + half):
+            d.ellipse([cx - w // 2, top - w // 2, cx + w // 2, top + w // 2], fill=255)
 
-def make_icon(size=256, style=None):
-    big = _draw(style or ICON_STYLE, size * 4)  # draw 4x bigger, then shrink = smooth edges
-    return big.resize((size, size), Image.LANCZOS)
+    def play(d):  # points down: also a download arrow
+        a, b = 134 if small else 114, 98 if small else 84
+        pts = [(mid - a, drop - b), (mid + a, drop - b), (mid, drop + b)]
+        d.polygon(pts, fill=255)
+        d.line(pts + pts[:2], fill=255, width=2 * r)
+        for x, y in pts:
+            d.ellipse([x - r, y - r, x + r, y + r], fill=255)
+
+    def trail(d):
+        d.polygon([(mid - 26, 0), (mid + 26, 0), (mid + 140, drop - 90), (mid - 140, drop - 90)], fill=255)
+
+    def put(paint, mask, strength=1.0, blur=0):
+        if blur:
+            mask = mask.filter(ImageFilter.GaussianBlur(blur))
+        img.paste(paint, (0, 0), mask.point(lambda v: int(v * strength)))
+
+    u, play = _shape(u), _shape(play)
+    fade = Image.new("L", (S, S), 255)
+    fade.paste(Image.linear_gradient("L").resize((S, drop - 90)))
+    trail = ImageChops.multiply(_shape(trail), fade)
+    if not small:
+        put(lava, u, 0.55, blur=75)
+        put(_gradient(("#FFB52E", "#FFB52E")), trail, 0.6, blur=34)
+    put(white, trail, 0.55, blur=0 if small else 10)
+    put(lava, u)
+    if not small:
+        put(_gradient(("#FFC896", "#FFC896")), play, 0.75, blur=36)
+    put(white, play)
+    inner = Image.new("L", (S, S), 0)
+    inner.paste(_shape(_tile).resize((S - 16, S - 16)), (8, 8))
+    put(_gradient(("#FFFFFF", "#30323F")), ImageChops.subtract(_shape(_tile), inner), 0.35)  # thin light edge
+    img.putalpha(_shape(_tile))
+    return img.resize((size, size), Image.LANCZOS)
 
 
 def icon_image(size=64):
     try:
-        return Image.open(ASSETS / "icon.png").convert("RGBA").resize((size, size), Image.LANCZOS)
+        if size <= 32:
+            img = Image.open(ASSETS / "Uniloader.ico")
+            img.size = (32, 32)  # the version drawn for small sizes
+        else:
+            img = Image.open(ASSETS / "icon.png")
+        return img.convert("RGBA").resize((size, size), Image.LANCZOS)
     except Exception:
         return make_icon(size)
+
+
+if __name__ == "__main__":
+    sizes = {n: make_icon(n) for n in (16, 20, 24, 32, 40, 48, 64, 128, 256)}
+    sizes[256].save(ASSETS / "icon.png")
+    sizes[256].save(ASSETS / "Uniloader.ico", sizes=[(n, n) for n in sizes], append_images=list(sizes.values()))
+    for n in (16, 32, 48, 128):
+        sizes[n].save(APP_DIR / "chrome_extension" / "icons" / f"icon{n}.png")

@@ -1,8 +1,10 @@
 """OS helpers: open files, show in folder, start with Windows, restart, shut down, taskbar progress."""
 import ctypes
 import os
+import struct
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -57,6 +59,39 @@ def keep_awake(on):
 def clipboard_number():
     """Changes whenever the clipboard does (cheaper than reading it). None if unknown."""
     return ctypes.windll.user32.GetClipboardSequenceNumber() if os.name == "nt" else None
+
+
+def _file_list(paths):
+    """Windows' DROPFILES: a 20-byte header (names start at 20, wide text), then the names."""
+    names = "".join(os.path.abspath(p) + "\0" for p in paths) + "\0"
+    return struct.pack("<IiiII", 20, 0, 0, 0, 1) + names.encode("utf-16-le")
+
+
+def copy_files(paths, hwnd):
+    """Copy the files themselves, like Ctrl+C in Explorer: they paste into chats, emails and folders."""
+    from ctypes import c_size_t, c_uint, c_void_p
+    user, kernel = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+    kernel.GlobalAlloc.restype = kernel.GlobalLock.restype = user.SetClipboardData.restype = c_void_p
+    kernel.GlobalAlloc.argtypes = [c_uint, c_size_t]
+    kernel.GlobalLock.argtypes = kernel.GlobalUnlock.argtypes = kernel.GlobalFree.argtypes = [c_void_p]
+    user.OpenClipboard.argtypes, user.SetClipboardData.argtypes = [c_void_p], [c_uint, c_void_p]
+    data = _file_list(paths)
+    for _ in range(10):  # another program may be using the clipboard for a moment
+        if user.OpenClipboard(hwnd):
+            break
+        time.sleep(0.03)
+    else:
+        raise OSError("another program is using the clipboard, try again")
+    try:
+        mem = kernel.GlobalAlloc(2, len(data))  # movable, as the clipboard wants it
+        ctypes.memmove(kernel.GlobalLock(mem), data, len(data))
+        kernel.GlobalUnlock(mem)
+        user.EmptyClipboard()
+        if not user.SetClipboardData(15, mem):  # 15 = a list of files; Windows owns the memory from here
+            kernel.GlobalFree(mem)
+            raise OSError("Windows refused it")
+    finally:
+        user.CloseClipboard()
 
 
 class TaskbarProgress:

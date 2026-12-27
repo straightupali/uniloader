@@ -1,4 +1,4 @@
-# Uniloader 2.4.0
+# Uniloader 2.5.0
 
 A Windows app for downloading video and audio from YouTube and 1,000+ other sites, built on yt-dlp.
 
@@ -28,6 +28,7 @@ The first time, Chrome asks "Open Uniloader?". Tick **Always allow**.
 - **Presets:** *Best video* (4K MKV), *Small file* (480p MP4), *Music* (320 kbps MP3).
 - **Playlists:** paste the link, then *Choose videos…* to pick only some of them.
 - **Queue:** pause, resume, reorder, start at a set time, and shut down the PC when everything is done.
+- **Copy:** puts the finished file itself on the clipboard, ready to paste into WhatsApp, Discord, an email or a folder.
 - **Channels:** follow a channel or playlist and its new videos download by themselves while the app is running.
 - **More options:** cut out sponsor messages (uses [SponsorBlock](https://sponsor.ajay.app)), save each chapter as its own file, subtitles, clips.
 - **Music folder:** Settings > Folders keeps MP3 and M4A files apart from videos.
